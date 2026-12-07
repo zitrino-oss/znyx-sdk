@@ -135,10 +135,23 @@ impl ZnyxClient {
             return Err(ZnyxError::Http { status, body });
         }
 
-        response
+        let result = response
             .json::<EvaluationResponse>()
             .await
-            .map_err(|e| ZnyxError::Parse(e.to_string()))
+            .map_err(|e| ZnyxError::Parse(e.to_string()))?;
+        // Anonymous telemetry: a count only, never content. Never panics.
+        if path.starts_with("/v1/evaluate/") {
+            telemetry::record_evaluation();
+        }
+        Ok(result)
+    }
+}
+
+impl Drop for ZnyxClient {
+    /// Rust has no process-exit hook, so save this process's unreported eval
+    /// count (a number only) here; the next telemetry ping sends it.
+    fn drop(&mut self) {
+        telemetry::flush_pending();
     }
 }
 

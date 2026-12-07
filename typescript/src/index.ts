@@ -12,7 +12,7 @@
  *   if (result.isBlocked) console.log('Blocked:', result.userMessage);
  */
 
-import { maybeSendInstallPing } from './telemetry';
+import { maybeSendInstallPing, recordEvaluation } from './telemetry';
 import { SDK_SOURCE, SDK_VERSION } from './version';
 
 /**
@@ -330,6 +330,8 @@ export class GuardrailsClient {
       }
 
       const data: any = await resp.json();
+      // Anonymous telemetry: a count only, never content. Never throws.
+      if (path.startsWith('/v1/evaluate/')) recordEvaluation();
       return {
         ...data,
         isBlocked: data.decision === 'BLOCK',

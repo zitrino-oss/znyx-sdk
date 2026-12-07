@@ -143,11 +143,21 @@ public class ZnyxClient {
             throw new ZnyxException(
                     "Server returned " + resp.statusCode() + " for " + path, resp.statusCode());
         }
+        EvaluationResponse result;
         try {
-            return mapper.readValue(resp.body(), EvaluationResponse.class);
+            result = mapper.readValue(resp.body(), EvaluationResponse.class);
         } catch (Exception e) {
             throw new ZnyxException("Failed to parse response: " + e.getMessage(), e);
         }
+        // Anonymous telemetry: a count only, never content. Never throws.
+        if (path.startsWith("/v1/evaluate/")) {
+            try {
+                Telemetry.recordEvaluation();
+            } catch (Exception ignored) {
+                // telemetry must never affect an evaluation's result
+            }
+        }
+        return result;
     }
 
     private static void applyDefaults(EvaluationRequest req) {

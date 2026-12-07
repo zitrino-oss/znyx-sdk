@@ -4,7 +4,12 @@ Sends a single fire-and-forget ping when a client is first constructed, then at
 most one "heartbeat" ping per 24h. Non-sensitive metadata only:
 
     install_id (random UUID, persisted to ~/.znyx/sdk-state-python.json),
-    SDK version, source ("python-sdk"), OS / arch / Python version, run_count.
+    SDK version, source ("python-sdk"), OS / arch / Python version,
+    run_count (processes that created a client: counted once per process, even
+    when no ping is due),
+    and eval_delta: how many evaluate calls succeeded since the previous ping (a
+    number only, never content). Calls not yet reported are kept in the state file
+    across process exits and sent with the next ping.
 
 No PII, no request content, no tenant data. Mirrors the runtime heartbeat
 (app/runtime/heartbeat.py) so SDK installs land in the same anonymous_installs
@@ -14,11 +19,13 @@ Opt-out: set ZNYX_TELEMETRY=false (on by default). Disclosed once to stderr on
 the first run. Every operation here is best-effort — telemetry must never slow
 down, block, or break the calling application.
 """
+import atexit
 import json
 import os
 import platform
 import sys
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,6 +58,14 @@ _SOURCE = "python-sdk"
 
 # Only attempt once per process, no matter how many clients are constructed.
 _attempted = False
+
+# Evaluations counted in this process and not yet written to the state file.
+# Guarded by _lock because the sync wrapper and user threads can evaluate concurrently.
+_lock = threading.Lock()
+_pending_evals = 0
+# time.monotonic() at which the next heartbeat is due; None until the first check.
+# Lets record_evaluation() decide "is a ping due?" without reading the state file.
+_next_ping_due = None
 
 _DISCLOSURE = (
     "[znyx-sdk] Anonymous usage telemetry is on (install id, SDK version, OS - "
@@ -99,12 +114,64 @@ def _sdk_version() -> str:
         return "unknown"
 
 
+def _add_to_saved_pending(count: int) -> None:
+    """Add evaluations to the state file's not-yet-reported total."""
+    if count <= 0:
+        return
+    with _lock:
+        state = _load_state()
+        state["pending_eval_count"] = _saved_pending(state) + count
+        _save_state(state)
+
+
+def _saved_pending(state: dict) -> int:
+    try:
+        return max(0, int(state.get("pending_eval_count", 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _post(payload: dict) -> None:
+    ok = False
     try:
         import httpx
-        httpx.post(_ENDPOINT, json=payload, timeout=3.0)
+        resp = httpx.post(_ENDPOINT, json=payload, timeout=3.0)
+        ok = resp.status_code < 400
     except Exception:
         pass  # never fail the app because of telemetry
+    if not ok:
+        # Not counted by the receiver: keep them for the next ping.
+        try:
+            _add_to_saved_pending(int(payload.get("eval_delta") or 0))
+        except Exception:
+            pass
+
+
+def _flush_at_exit() -> None:
+    """Save this process's unreported evaluations so the next ping includes them."""
+    global _pending_evals
+    try:
+        with _lock:
+            count, _pending_evals = _pending_evals, 0
+        _add_to_saved_pending(count)
+    except Exception:
+        pass
+
+
+def record_evaluation() -> None:
+    """Count one successful evaluate call. Cheap: an in-memory increment, plus a
+    heartbeat when one is due, so a long-running process still reports daily."""
+    global _pending_evals
+    try:
+        if not _ENDPOINT or not _enabled():
+            return
+        with _lock:
+            _pending_evals += 1
+            due = _next_ping_due is not None and time.monotonic() >= _next_ping_due
+        if due:
+            _ping_if_due()
+    except Exception:
+        pass  # telemetry must never break an evaluate call
 
 
 def maybe_send_install_ping() -> None:
@@ -117,31 +184,65 @@ def maybe_send_install_ping() -> None:
     try:
         if not _ENDPOINT or not _enabled():
             return
+        atexit.register(_flush_at_exit)
+        _record_run()
+        _ping_if_due()
+    except Exception:
+        pass  # telemetry must never break client construction
 
+
+def _record_run() -> None:
+    """Count this process as one run, whether or not a ping goes out now. Runs
+    used to be counted only when a ping was sent (at most once a day), so the
+    reported run_count undercounted every install that ran more often."""
+    with _lock:
         state = _load_state()
-        last_ping = state.get("last_ping_at")
-
-        if not last_ping:
-            event_type = "first_run"
-        else:
-            try:
-                elapsed = (_now() - datetime.fromisoformat(last_ping)).total_seconds()
-            except (ValueError, TypeError):
-                elapsed = _HEARTBEAT_INTERVAL  # unparseable -> treat as due
-            if elapsed < _HEARTBEAT_INTERVAL:
-                return  # throttled
-            event_type = "heartbeat"
-
-        install_id = state.get("install_id") or str(uuid.uuid4())
-        run_count = int(state.get("run_count", 0)) + 1
-        now_iso = _now().isoformat()
-        state.update({
-            "install_id": install_id,
-            "first_seen_at": state.get("first_seen_at", now_iso),
-            "last_ping_at": now_iso,
-            "run_count": run_count,
-        })
+        try:
+            runs = int(state.get("run_count", 0))
+        except (TypeError, ValueError):
+            runs = 0
+        state["run_count"] = runs + 1
         _save_state(state)
+
+
+def _ping_if_due() -> None:
+    global _pending_evals, _next_ping_due
+    try:
+        with _lock:
+            state = _load_state()
+            last_ping = state.get("last_ping_at")
+
+            if not last_ping:
+                event_type = "first_run"
+            else:
+                try:
+                    elapsed = (_now() - datetime.fromisoformat(last_ping)).total_seconds()
+                except (ValueError, TypeError):
+                    elapsed = _HEARTBEAT_INTERVAL  # unparseable -> treat as due
+                if elapsed < _HEARTBEAT_INTERVAL:
+                    _next_ping_due = time.monotonic() + (_HEARTBEAT_INTERVAL - max(elapsed, 0))
+                    return  # throttled
+                event_type = "heartbeat"
+
+            # Everything not yet reported: earlier processes' (from the state file)
+            # plus this process's. Cleared now; _post puts it back if the send fails.
+            eval_delta = _saved_pending(state) + _pending_evals
+            _pending_evals = 0
+            _next_ping_due = time.monotonic() + _HEARTBEAT_INTERVAL
+
+            install_id = state.get("install_id") or str(uuid.uuid4())
+            try:
+                run_count = int(state.get("run_count", 0))  # counted by _record_run()
+            except (TypeError, ValueError):
+                run_count = 0
+            now_iso = _now().isoformat()
+            state.update({
+                "install_id": install_id,
+                "first_seen_at": state.get("first_seen_at", now_iso),
+                "last_ping_at": now_iso,
+                "pending_eval_count": 0,
+            })
+            _save_state(state)
 
         if event_type == "first_run":
             try:
@@ -159,8 +260,12 @@ def maybe_send_install_ping() -> None:
             "arch": platform.machine(),
             "python_version": platform.python_version(),
             "run_count": run_count,
+            # eval_delta is added to the receiver's lifetime total. eval_count carries
+            # the same number for receivers that predate eval_delta.
+            "eval_delta": eval_delta,
+            "eval_count": eval_delta,
             "timestamp": now_iso,
         }
         threading.Thread(target=_post, args=(payload,), daemon=True).start()
     except Exception:
-        pass  # telemetry must never break client construction
+        pass  # telemetry must never break the caller

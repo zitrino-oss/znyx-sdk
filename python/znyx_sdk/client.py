@@ -40,6 +40,16 @@ _SDK_IDENTITY = {
 }
 
 
+def _count_evaluation() -> None:
+    """Count a successful evaluate call for anonymous telemetry (a number only).
+    Never raises: telemetry must not affect an evaluation's result."""
+    try:
+        from znyx_sdk._telemetry import record_evaluation
+        record_evaluation()
+    except Exception:
+        pass
+
+
 class GuardrailsClient:
     """
     Async client for the Guardrails Runtime API.
@@ -141,7 +151,10 @@ class GuardrailsClient:
                 if resp.status_code >= 400:
                     raise GuardrailsError(f"Request failed: {resp.status_code} {resp.text}", status_code=resp.status_code)
 
-                return resp.json()
+                data = resp.json()
+                if path.startswith("/v1/evaluate/"):
+                    _count_evaluation()
+                return data
 
             except httpx.TimeoutException:
                 if attempt < self.max_retries:

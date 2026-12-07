@@ -17,7 +17,8 @@ A single JSON payload with non-sensitive metadata only:
 | `event_type` | `first_run` / `heartbeat` | Whether this is the first ping or a periodic one. |
 | `os` / `os_version` / `arch` | `Linux` / `6.1.0` / `x86_64` | Operating system, release, and CPU architecture. |
 | `python_version` | `3.11.4` | The language runtime version (where available). The receiver's schema predates the multi-language SDKs, so every SDK reports its runtime version under this field name; `source` says which runtime it actually is. |
-| `run_count` | `7` | How many times a client has been constructed on this install. |
+| `run_count` | `7` | How many processes have used the SDK on this install: counted once per process, when it constructs its first client, whether or not a ping is sent then. (Older releases counted only processes that happened to send a ping, so they reported at most one run a day.) |
+| `eval_delta` / `eval_count` | `212` | How many evaluate calls succeeded since the previous ping — a number only, never content. Failed calls are not counted. Both fields carry the same value (`eval_count` is for older receivers). Calls not yet reported are stored as `pending_eval_count` in the state file, so they survive the process exiting and go out with the next ping. If a ping is not accepted, its count is put back for the next one. |
 | `timestamp` | ISO 8601 | When the ping was generated. |
 
 **We do NOT collect:**
@@ -33,6 +34,18 @@ A single JSON payload with non-sensitive metadata only:
 - After that, at most **one ping per 24 hours** ("heartbeat"), throttled via the
   timestamp in the SDK's state file under `~/.znyx/`. Each SDK language keeps its
   own state file, so one SDK's ping schedule never suppresses another's.
+- In a long-running process, the heartbeat also goes out on the first evaluate
+  call after 24 hours have passed, so the process doesn't have to construct a new
+  client to report.
+
+### When the eval count is saved
+
+A process's unreported evaluations are written to its state file when it exits
+(Python `atexit`, Node `process.on('exit')`, Java shutdown hook, .NET
+`ProcessExit`, Ruby `at_exit`). Rust has no process-exit hook, so the Rust SDK
+saves when a `ZnyxClient` is dropped and, while evaluating, at most once a
+minute. A process killed abruptly (e.g. `SIGKILL`) can lose evaluations made
+since the last save; those are under-counted, never over-counted.
 
 Every ping is **fire-and-forget and best-effort**: it runs off the calling thread
 with a short timeout and can never slow down, block, or break your application. On
