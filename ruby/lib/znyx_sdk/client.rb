@@ -118,11 +118,20 @@ module ZnyxSdk
         )
       end
 
-      EvaluationResponse.new(JSON.parse(response.body))
+      result = EvaluationResponse.new(JSON.parse(response.body))
+      count_evaluation if path.start_with?("/v1/evaluate/")
+      result
     rescue ZnyxError
       raise
     rescue => e
       raise ZnyxError, "HTTP request failed: #{e.message}"
+    end
+
+    # Anonymous telemetry: a count only, never content. Never raises.
+    def count_evaluation
+      Telemetry.record_evaluation
+    rescue StandardError
+      # telemetry must never affect an evaluation's result
     end
 
     # 128-bit random id, same shape as the other SDKs.

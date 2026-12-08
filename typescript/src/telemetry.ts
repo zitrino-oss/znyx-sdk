@@ -6,7 +6,12 @@ import { SDK_SOURCE, SDK_VERSION } from './version';
  * at most one "heartbeat" ping per 24h. Non-sensitive metadata only:
  *
  *   install_id (random UUID, persisted to ~/.znyx/sdk-state-node.json),
- *   SDK version, source ("node-sdk"), platform / arch / OS release, run_count.
+ *   SDK version, source ("node-sdk"), platform / arch / OS release,
+ *   run_count (processes that created a client: counted once per process, even
+ *   when no ping is due),
+ *   and eval_delta: how many evaluate calls succeeded since the previous ping
+ *   (a number only, never content). Calls not yet reported are kept in the
+ *   state file across process exits and sent with the next ping.
  *
  * No PII, no request content. Mirrors the runtime heartbeat so SDK installs
  * land in the same anonymous_installs table, tagged with source.
@@ -55,6 +60,23 @@ const DISCLOSURE =
 // Only attempt once per process, no matter how many clients are constructed.
 let attempted = false;
 
+// Evaluations counted in this process and not yet written to the state file.
+let pendingEvals = 0;
+// Date.now() at which the next heartbeat is due; null until the first check.
+// Lets recordEvaluation() decide "is a ping due?" without touching the filesystem.
+let nextPingDue: number | null = null;
+
+// Node builtins, loaded once by maybeSendInstallPing(). The exit hook runs
+// synchronously, so it cannot await a dynamic import of its own.
+type NodeMods = {
+  fs: typeof import('node:fs');
+  os: typeof import('node:os');
+  path: typeof import('node:path');
+  randomUUID: () => string;
+  stateFile: string;
+};
+let mods: NodeMods | null = null;
+
 function isNode(): boolean {
   return typeof process !== 'undefined' && !!process.versions?.node;
 }
@@ -62,6 +84,65 @@ function isNode(): boolean {
 function enabled(): boolean {
   const val = (process.env?.ZNYX_TELEMETRY || 'true').toLowerCase();
   return val !== 'false' && val !== '0' && val !== 'no';
+}
+
+function loadState(m: NodeMods): Record<string, any> {
+  try {
+    if (m.fs.existsSync(m.stateFile)) return JSON.parse(m.fs.readFileSync(m.stateFile, 'utf8'));
+  } catch {
+    // fall through
+  }
+  return {};
+}
+
+function saveState(m: NodeMods, state: Record<string, any>): void {
+  try {
+    m.fs.mkdirSync(m.path.dirname(m.stateFile), { recursive: true });
+    m.fs.writeFileSync(m.stateFile, JSON.stringify(state, null, 2));
+  } catch {
+    // best-effort; never raise
+  }
+}
+
+function savedPending(state: Record<string, any>): number {
+  const n = Math.floor(Number(state.pending_eval_count));
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/** Add evaluations to the state file's not-yet-reported total. */
+function addToSavedPending(count: number): void {
+  if (!mods || count <= 0) return;
+  const state = loadState(mods);
+  state.pending_eval_count = savedPending(state) + count;
+  saveState(mods, state);
+}
+
+/**
+ * Save this process's unreported evaluations so the next ping includes them.
+ * Runs on process exit; exported so tests can simulate an exit.
+ */
+export function flushAtExit(): void {
+  try {
+    const count = pendingEvals;
+    pendingEvals = 0;
+    addToSavedPending(count);
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Count one successful evaluate call. Cheap: an in-memory increment, plus a
+ * heartbeat when one is due, so a long-running process still reports daily.
+ */
+export function recordEvaluation(): void {
+  try {
+    if (!mods) return; // telemetry off, not Node, or not initialised
+    pendingEvals += 1;
+    if (nextPingDue !== null && Date.now() >= nextPingDue) pingIfDue();
+  } catch {
+    // Telemetry must never break an evaluate call.
+  }
 }
 
 /** Send an anonymous install ping, throttled to once per 24h. Fire-and-forget. */
@@ -77,43 +158,65 @@ export async function maybeSendInstallPing(): Promise<void> {
     const os = await import('node:os');
     const path = await import('node:path');
     const { randomUUID } = await import('node:crypto');
+    mods = { fs, os, path, randomUUID, stateFile: path.join(os.homedir(), '.znyx', 'sdk-state-node.json') };
 
-    const stateFile = path.join(os.homedir(), '.znyx', 'sdk-state-node.json');
+    process.on('exit', flushAtExit);
+    recordRun();
+    pingIfDue();
+  } catch {
+    // Telemetry must never break client construction.
+  }
+}
 
-    let state: Record<string, any> = {};
-    try {
-      if (fs.existsSync(stateFile)) state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-    } catch {
-      state = {};
-    }
+/**
+ * Count this process as one run, whether or not a ping goes out now. Runs used
+ * to be counted only when a ping was sent (at most once a day), so the reported
+ * run_count undercounted every install that ran more often.
+ */
+function recordRun(): void {
+  if (!mods) return;
+  const state = loadState(mods);
+  state.run_count = (Number(state.run_count) || 0) + 1;
+  saveState(mods, state);
+}
+
+function pingIfDue(): void {
+  try {
+    const m = mods;
+    if (!m) return;
+    let state = loadState(m);
 
     const now = new Date();
     const lastPing = state.last_ping_at ? new Date(state.last_ping_at) : null;
     let eventType: string;
     if (!lastPing || isNaN(lastPing.getTime())) {
       eventType = 'first_run';
-    } else if (now.getTime() - lastPing.getTime() < HEARTBEAT_INTERVAL_MS) {
-      return; // throttled
     } else {
+      const elapsed = now.getTime() - lastPing.getTime();
+      if (elapsed < HEARTBEAT_INTERVAL_MS) {
+        nextPingDue = now.getTime() + (HEARTBEAT_INTERVAL_MS - Math.max(elapsed, 0));
+        return; // throttled
+      }
       eventType = 'heartbeat';
     }
 
-    const installId: string = state.install_id || randomUUID();
-    const runCount: number = (Number(state.run_count) || 0) + 1;
+    // Everything not yet reported: earlier processes' (from the state file) plus
+    // this process's. Cleared now; put back below if the send fails.
+    const evalDelta = savedPending(state) + pendingEvals;
+    pendingEvals = 0;
+    nextPingDue = now.getTime() + HEARTBEAT_INTERVAL_MS;
+
+    const installId: string = state.install_id || m.randomUUID();
+    const runCount: number = Number(state.run_count) || 0; // counted by recordRun()
     const nowIso = now.toISOString();
     state = {
       ...state,
       install_id: installId,
       first_seen_at: state.first_seen_at || nowIso,
       last_ping_at: nowIso,
-      run_count: runCount,
+      pending_eval_count: 0,
     };
-    try {
-      fs.mkdirSync(path.dirname(stateFile), { recursive: true });
-      fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
-    } catch {
-      // best-effort; never raise
-    }
+    saveState(m, state);
 
     if (eventType === 'first_run') {
       try {
@@ -129,7 +232,7 @@ export async function maybeSendInstallPing(): Promise<void> {
       event_type: eventType,
       source: SOURCE,
       os: process.platform,
-      os_version: os.release(),
+      os_version: m.os.release(),
       arch: process.arch,
       // Sent under python_version: the receiver's schema predates the
       // multi-language SDKs and only has this one runtime-version field, so
@@ -137,17 +240,32 @@ export async function maybeSendInstallPing(): Promise<void> {
       // `source` above says which runtime this actually is.
       python_version: process.versions.node,
       run_count: runCount,
+      // eval_delta is added to the receiver's lifetime total. eval_count carries
+      // the same number for receivers that predate eval_delta.
+      eval_delta: evalDelta,
+      eval_count: evalDelta,
       timestamp: nowIso,
     };
 
-    // Fire-and-forget — do not await; swallow every error.
+    // Fire-and-forget — do not await; swallow every error. If the receiver did
+    // not accept the ping, keep the evaluations for the next one.
     fetch(ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(3000),
-    }).catch(() => {});
+    })
+      .then((resp) => {
+        if (!resp.ok) addToSavedPending(evalDelta);
+      })
+      .catch(() => {
+        try {
+          addToSavedPending(evalDelta);
+        } catch {
+          // ignore
+        }
+      });
   } catch {
-    // Telemetry must never break client construction.
+    // Telemetry must never break the caller.
   }
 }

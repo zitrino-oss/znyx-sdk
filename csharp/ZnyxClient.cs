@@ -106,8 +106,16 @@ public sealed class ZnyxClient : IDisposable
                 (int)response.StatusCode);
         }
 
-        var result = await response.Content.ReadFromJsonAsync<T>(JsonOptions, ct);
-        return result ?? throw new ZnyxException("Empty response from ZNYX Runtime");
+        var result = await response.Content.ReadFromJsonAsync<T>(JsonOptions, ct)
+                     ?? throw new ZnyxException("Empty response from ZNYX Runtime");
+
+        // Anonymous telemetry: a count only, never content. Never throws.
+        if (path.StartsWith("v1/evaluate/", StringComparison.Ordinal))
+        {
+            try { Telemetry.RecordEvaluation(); }
+            catch { /* telemetry must never affect an evaluation's result */ }
+        }
+        return result;
     }
 
     private static void ApplyDefaults(EvaluationRequest req)
